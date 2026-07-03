@@ -37,6 +37,7 @@ CENTER_3X3 = {7, 8, 9, 12, 13, 14, 17, 18, 19}
 DIAGONAL_1 = {1, 7, 13, 19, 25}
 DIAGONAL_2 = {5, 9, 13, 17, 21}
 TOP100_SOURCE_MODEL = "top100_ranker_v1_hard_negatives_advanced_studies"
+_ADVANCED_MODEL_CACHE: Dict[Tuple[int, int, str], "AdvancedStudyModel"] = {}
 
 
 @dataclass(frozen=True)
@@ -287,6 +288,28 @@ def _build_advanced_model(concursos: pd.DataFrame) -> AdvancedStudyModel:
         expected=expected,
         n_draws=n_draws,
     )
+
+
+def _advanced_model_cache_key(concursos: pd.DataFrame) -> Tuple[int, int, str]:
+    if concursos.empty:
+        return (0, 0, "")
+    df = concursos.copy().sort_values("concurso").reset_index(drop=True)
+    last = df.iloc[-1]
+    return (int(len(df)), int(last.get("concurso", 0) or 0), str(last.get("data_sorteio", "")))
+
+
+def _get_advanced_model(concursos: pd.DataFrame) -> AdvancedStudyModel:
+    key = _advanced_model_cache_key(concursos)
+    cached = _ADVANCED_MODEL_CACHE.get(key)
+    if cached is not None:
+        return cached
+    model = _build_advanced_model(concursos)
+    _ADVANCED_MODEL_CACHE[key] = model
+    if len(_ADVANCED_MODEL_CACHE) > 4:
+        oldest_key = next(iter(_ADVANCED_MODEL_CACHE))
+        if oldest_key != key:
+            _ADVANCED_MODEL_CACHE.pop(oldest_key, None)
+    return model
 
 
 def _family_combo_score(
@@ -992,7 +1015,7 @@ def enrich_candidates_with_top100_scores(
         prepared["rank"] = prepared["rank"].fillna(fallback_ranks).astype(int)
     else:
         prepared.insert(0, "rank", range(1, len(prepared) + 1))
-    model = _build_advanced_model(concursos)
+    model = _get_advanced_model(concursos)
     guarded = enrich_candidates_with_decision_guard(prepared)
     rows: List[Dict[str, object]] = []
     for _, row in guarded.iterrows():
@@ -1109,7 +1132,16 @@ def select_top100_portfolio(candidates: pd.DataFrame, *, top_count: int, max_ove
     if candidates.empty:
         raise ValueError("Nenhum candidato disponivel para selecionar Top 100.")
     ranked = candidates.sort_values(["score_top100", "score_final", "nums"], ascending=[False, False, True]).reset_index(drop=True)
+    ranked_records: List[Tuple[Dict[str, object], Tuple[int, ...], set[int]]] = []
+    for _, row in ranked.iterrows():
+        row_dict = row.to_dict()
+        try:
+            nums = _parse_nums(str(row_dict["nums"]))
+        except ValueError:
+            continue
+        ranked_records.append((row_dict, nums, set(int(n) for n in nums)))
     selected: List[Dict[str, object]] = []
+    selected_sets: List[set[int]] = []
     selected_nums: set[str] = set()
     number_counts: Counter[int] = Counter()
     first_counts: Counter[int] = Counter()
@@ -1136,12 +1168,11 @@ def select_top100_portfolio(candidates: pd.DataFrame, *, top_count: int, max_ove
             best_score: float | None = None
             best_overlap = 0
             best_nums: Tuple[int, ...] | None = None
-            for _, row in ranked.iterrows():
+            for row, nums, nums_set in ranked_records:
                 nums_text = str(row["nums"])
                 if nums_text in selected_nums:
                     continue
-                nums = _parse_nums(nums_text)
-                overlap = _max_overlap_with_selected(nums, selected)
+                overlap = max((len(nums_set & other) for other in selected_sets), default=0)
                 if selected and overlap > int(overlap_limit):
                     continue
                 if number_cap is not None and any(number_counts[int(n)] >= int(number_cap) for n in nums):
@@ -1160,7 +1191,7 @@ def select_top100_portfolio(candidates: pd.DataFrame, *, top_count: int, max_ove
                 )
                 if best_score is None or adjusted > best_score:
                     best_score = adjusted
-                    best_row = row.to_dict()
+                    best_row = dict(row)
                     best_overlap = int(overlap)
                     best_nums = nums
             if best_row is None or best_nums is None:
@@ -1183,6 +1214,7 @@ def select_top100_portfolio(candidates: pd.DataFrame, *, top_count: int, max_ove
                 )
             )
             selected.append(best_row)
+            selected_sets.append(set(int(n) for n in best_nums))
             selected_nums.add(str(best_row["nums"]))
             number_counts.update(int(n) for n in best_nums)
             first_counts[best_first] += 1
@@ -1199,12 +1231,11 @@ def select_top100_portfolio(candidates: pd.DataFrame, *, top_count: int, max_ove
             best_score = None
             best_overlap = 0
             best_nums = None
-            for _, row in ranked.iterrows():
+            for row, nums, nums_set in ranked_records:
                 nums_text = str(row["nums"])
                 if nums_text in selected_nums:
                     continue
-                nums = _parse_nums(nums_text)
-                overlap = _max_overlap_with_selected(nums, selected)
+                overlap = max((len(nums_set & other) for other in selected_sets), default=0)
                 if selected and overlap > int(overlap_limit):
                     continue
                 if number_cap is not None and any(number_counts[int(n)] >= int(number_cap) for n in nums):
@@ -1223,7 +1254,7 @@ def select_top100_portfolio(candidates: pd.DataFrame, *, top_count: int, max_ove
                 )
                 if best_score is None or adjusted > best_score:
                     best_score = adjusted
-                    best_row = row.to_dict()
+                    best_row = dict(row)
                     best_overlap = int(overlap)
                     best_nums = nums
             if best_row is None or best_nums is None:
@@ -1246,6 +1277,7 @@ def select_top100_portfolio(candidates: pd.DataFrame, *, top_count: int, max_ove
                 )
             )
             selected.append(best_row)
+            selected_sets.append(set(int(n) for n in best_nums))
             selected_nums.add(str(best_row["nums"]))
             number_counts.update(int(n) for n in best_nums)
             first_counts[best_first] += 1
