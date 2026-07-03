@@ -42,7 +42,12 @@ from lotofacil_analytics.selection_guard import build_number_guard_table, enrich
 from lotofacil_analytics.supervised_calibration import load_supervised_calibration_status, run_supervised_calibration
 from lotofacil_analytics.temporal_deep import build_temporal_deep_rows, temporal_deep_number_scores
 from lotofacil_analytics.top50_refinement_engine import load_top50_refinement_status, run_top50_refinement
-from lotofacil_analytics.top100_engine import build_top100_prediction, run_top100_backtest, select_top100_portfolio
+from lotofacil_analytics.top100_engine import (
+    _build_last_draw_neighborhood_candidates,
+    build_top100_prediction,
+    run_top100_backtest,
+    select_top100_portfolio,
+)
 from lotofacil_analytics.top100_repair_learning import learn_from_prediction
 from lotofacil_analytics.top100_walkforward_learning import Top100WalkForwardLearningPipeline
 from lotofacil_analytics.normalize import normalize_contest
@@ -975,6 +980,39 @@ class LotofacilValidationTest(unittest.TestCase):
             self.assertIn(number, payload["add_scores"])
         for number in ["12", "13", "14", "15"]:
             self.assertIn(number, payload["remove_scores"])
+
+    def test_top100_last_draw_neighborhood_builds_swap_candidates(self) -> None:
+        draws = [
+            [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
+            [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
+        ]
+        rows = []
+        for idx, nums in enumerate(draws, start=1):
+            payload = payload_with_dezenas(idx, nums)
+            payload["nomeMunicipioUFSorteio"] = "SAO PAULO, SP"
+            payload["localSorteio"] = "ESPAÇO DA SORTE"
+            rows.append(normalize_contest(payload))
+        concursos = pd.DataFrame(rows)
+        repair_payload = {
+            "contests": 1,
+            "add_scores": {"16": 100.0, "17": 90.0, "18": 80.0},
+            "remove_scores": {"1": 100.0, "2": 90.0, "3": 80.0},
+            "swap_counter": {"3": 10.0},
+        }
+
+        candidates = _build_last_draw_neighborhood_candidates(
+            concursos,
+            [],
+            top_count=100,
+            repair_payload=repair_payload,
+            target_rows=40,
+            quick_mode=True,
+        )
+
+        self.assertFalse(candidates.empty)
+        self.assertIn("vizinhanca_trocas", candidates.columns)
+        self.assertTrue(any(str(value).startswith("last_draw_neighborhood_") for value in candidates["source_model"]))
+        self.assertTrue(any({"16", "17"}.issubset(set(str(text).split())) for text in candidates["nums"]))
 
     def test_top100_walkforward_learning_writes_outputs(self) -> None:
         rows = []

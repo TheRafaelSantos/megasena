@@ -19,6 +19,7 @@ from .top50_refinement import REFINEMENT_FEATURES, load_top50_refinement_payload
 from .top100_engine import (
     _actual_candidate_row,
     _build_coverage_hedge_candidates,
+    _build_last_draw_neighborhood_candidates,
     _format_nums,
     _nums_from_row,
     enrich_candidates_with_top100_scores,
@@ -526,7 +527,15 @@ class Top100WalkForwardLearningPipeline:
                 top_count=int(top_count),
                 target_rows=max(int(top_count) * 8, 800),
             )
-            scored_pool = pd.concat([base_pool, hedge_pool], ignore_index=True).drop_duplicates(subset=["nums"], keep="first")
+            neighborhood_pool = _build_last_draw_neighborhood_candidates(
+                train_df,
+                list(base_pool["nums"].astype(str)) + (list(hedge_pool["nums"].astype(str)) if "nums" in hedge_pool.columns else []),
+                top_count=int(top_count),
+                repair_payload=repair_payload,
+                target_rows=max(int(top_count) * 10, 1000),
+                quick_mode=True,
+            )
+            scored_pool = pd.concat([base_pool, hedge_pool, neighborhood_pool], ignore_index=True).drop_duplicates(subset=["nums"], keep="first")
             enriched = enrich_candidates_with_top100_scores(
                 scored_pool,
                 train_df,

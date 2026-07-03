@@ -702,6 +702,164 @@ def _number_score_from_payload(payload: Mapping[str, object], key: str) -> Dict[
     return out
 
 
+def _ranked_combos_by_number_score(
+    pool: Sequence[int],
+    size: int,
+    scores: Mapping[int, float],
+    *,
+    limit: int,
+) -> List[Tuple[float, Tuple[int, ...]]]:
+    rows: List[Tuple[float, Tuple[int, ...]]] = []
+    for combo in combinations(tuple(sorted(int(n) for n in pool)), int(size)):
+        strength = _avg([float(scores.get(int(n), 0.0)) for n in combo])
+        spread_bonus = (max(combo) - min(combo)) * 0.015 if combo else 0.0
+        rows.append((round(strength + spread_bonus, 6), tuple(combo)))
+    rows.sort(key=lambda item: (-item[0], item[1]))
+    return rows[: max(1, int(limit))]
+
+
+def _build_last_draw_neighborhood_candidates(
+    concursos: pd.DataFrame,
+    existing_nums: Sequence[str],
+    *,
+    top_count: int,
+    repair_payload: Mapping[str, object] | None = None,
+    target_rows: int | None = None,
+    quick_mode: bool = False,
+) -> pd.DataFrame:
+    if int(top_count) < 50 or concursos.empty:
+        return pd.DataFrame()
+    df = concursos.copy().sort_values("concurso").reset_index(drop=True)
+    last_row = df.iloc[-1]
+    last_concurso = int(last_row["concurso"])
+    last_draw = _nums_from_row(last_row)
+    last_set = set(last_draw)
+    outside = [n for n in NUMBERS if n not in last_set]
+    if not outside:
+        return pd.DataFrame()
+
+    payload = repair_payload or {}
+    add_scores = _number_score_from_payload(payload, "add_scores")
+    remove_scores = _number_score_from_payload(payload, "remove_scores")
+    learned_contests = int(payload.get("contests", 0) or 0) if payload else 0
+    low_recent = _recent_low_frequency_numbers(df, window=30)
+    low_rank = {int(n): int(idx) for idx, n in enumerate(low_recent)}
+
+    all_counts: Counter[int] = Counter()
+    recent_counts: Counter[int] = Counter()
+    for _, row in df.iterrows():
+        all_counts.update(_nums_from_row(row))
+    recent_df = df.tail(min(30, len(df)))
+    for _, row in recent_df.iterrows():
+        recent_counts.update(_nums_from_row(row))
+    expected_all = max(1.0, float(len(df)) * 15.0 / 25.0)
+    expected_recent = max(1.0, float(len(recent_df)) * 15.0 / 25.0)
+
+    def add_strength(n: int) -> float:
+        learned = float(add_scores.get(int(n), 0.0))
+        recent_balance = _score_closeness(recent_counts.get(int(n), 0), expected_recent, max(1.0, expected_recent * 0.22))
+        history_balance = _score_closeness(all_counts.get(int(n), 0), expected_all, max(1.0, expected_all * 0.16))
+        low_bonus = max(0.0, 24.0 - float(low_rank.get(int(n), 24))) / 24.0 * 18.0
+        return round((learned * 0.62) + (recent_balance * 0.18) + (history_balance * 0.12) + low_bonus, 6)
+
+    def remove_strength(n: int) -> float:
+        learned = float(remove_scores.get(int(n), 0.0))
+        recent_over = max(0.0, float(recent_counts.get(int(n), 0)) - expected_recent) / max(1.0, expected_recent * 0.18) * 22.0
+        history_over = max(0.0, float(all_counts.get(int(n), 0)) - expected_all) / max(1.0, expected_all * 0.12) * 12.0
+        return round((learned * 0.66) + recent_over + history_over, 6)
+
+    add_rank = {n: add_strength(n) for n in outside}
+    remove_rank = {n: remove_strength(n) for n in last_draw}
+    add_pool = sorted(outside, key=lambda n: (-add_rank.get(n, 0.0), low_rank.get(n, 999), n))[:10]
+    remove_pool = sorted(last_draw, key=lambda n: (-remove_rank.get(n, 0.0), -recent_counts.get(n, 0), n))[:12]
+    if len(add_pool) < 2 or len(remove_pool) < 2:
+        return pd.DataFrame()
+
+    swap_counter_raw = payload.get("swap_counter", {}) if payload else {}
+    learned_order: List[int] = []
+    if isinstance(swap_counter_raw, dict):
+        for key, _value in sorted(swap_counter_raw.items(), key=lambda item: (-float(item[1] or 0.0), str(item[0]))):
+            if str(key).isdigit() and 2 <= int(key) <= 6 and int(key) not in learned_order:
+                learned_order.append(int(key))
+    swap_order = learned_order + [size for size in [3, 4, 5, 2, 6] if size not in learned_order]
+    combo_limit = 16 if quick_mode else 34
+    target_rows = int(target_rows) if target_rows is not None else max(int(top_count) * (10 if quick_mode else 18), 1000 if quick_mode else 1600)
+    seen = {str(value) for value in existing_nums}
+    rng = random.Random(910000 + last_concurso + (learned_contests * 31))
+    rows: List[Dict[str, object]] = []
+
+    for swap_size in swap_order:
+        if int(swap_size) > len(add_pool) or int(swap_size) > len(remove_pool):
+            continue
+        add_combos = _ranked_combos_by_number_score(add_pool, int(swap_size), add_rank, limit=combo_limit)
+        remove_combos = _ranked_combos_by_number_score(remove_pool, int(swap_size), remove_rank, limit=combo_limit)
+        local: List[Tuple[float, str, Tuple[int, ...], Tuple[int, ...]]] = []
+        for remove_score, removed in remove_combos:
+            for add_score, added in add_combos:
+                nums = tuple(sorted((last_set - set(removed)) | set(added)))
+                if len(nums) != 15 or len(set(nums)) != 15:
+                    continue
+                nums_text = _format_nums(nums)
+                if nums_text in seen:
+                    continue
+                rows_count, cols_count = _grid_counts(nums)
+                even_count = sum(1 for n in nums if int(n) % 2 == 0)
+                total = sum(int(n) for n in nums)
+                if not (5 <= even_count <= 10 and 160 <= total <= 230 and max(rows_count) <= 5 and max(cols_count) <= 5):
+                    continue
+                geometry_score = (_distribution_score(rows_count, [3, 3, 3, 3, 3], scale=0.75) * 0.55) + (
+                    _distribution_score(cols_count, [3, 3, 3, 3, 3], scale=0.75) * 0.45
+                )
+                swap_preference = {2: 78.0, 3: 92.0, 4: 89.0, 5: 84.0, 6: 78.0}.get(int(swap_size), 76.0)
+                score = (
+                    swap_preference * 0.34
+                    + ((float(remove_score) + float(add_score)) / 2.0) * 0.36
+                    + geometry_score * 0.18
+                    + rng.random() * 1.8
+                    + min(8.0, learned_contests * 0.06)
+                )
+                local.append((round(score, 6), nums_text, tuple(sorted(removed)), tuple(sorted(added))))
+        local.sort(key=lambda item: (-item[0], item[1]))
+        for score, nums_text, removed, added in local[: max(80, int(top_count))]:
+            if nums_text in seen:
+                continue
+            seen.add(nums_text)
+            bounded_score = round(min(97.0, max(72.0, float(score))), 6)
+            rows.append(
+                {
+                    "rank": 760000 + len(rows) + 1,
+                    "nums": nums_text,
+                    "score_final": bounded_score,
+                    "score_estatistico": bounded_score,
+                    "score_historico": 68.0,
+                    "score_atraso": 64.0,
+                    "score_combinatorio": 73.0,
+                    "score_localidade_numerologia": 50.0,
+                    "score_contextual": 52.0,
+                    "score_climatico": 50.0,
+                    "score_temporal_profundo": 61.0,
+                    "score_cenarios": 66.0,
+                    "score_contrarian": 66.0,
+                    "score_transicao": 73.0,
+                    "score_decisao_protegida": bounded_score,
+                    "score_cobertura_risco_falso_negativo": 80.0,
+                    "score_weights": f"last_draw_neighborhood_repair_contests={learned_contests}",
+                    "source_model": f"last_draw_neighborhood_swap{int(swap_size)}",
+                    "metodo": f"last_draw_neighborhood_swap{int(swap_size)}",
+                    "concurso_base_final": last_concurso,
+                    "vizinhanca_trocas": int(swap_size),
+                    "vizinhanca_base_concurso": last_concurso,
+                    "vizinhanca_dezenas_base": _format_nums(last_draw),
+                    "vizinhanca_dezenas_sair": _format_nums(removed),
+                    "vizinhanca_dezenas_entrar": _format_nums(added),
+                    "score_vizinhanca_ultimo_sorteio": bounded_score,
+                }
+            )
+            if len(rows) >= target_rows:
+                return pd.DataFrame(rows)
+    return pd.DataFrame(rows)
+
+
 def _build_top100_repair_swap_candidates(
     selected_games: pd.DataFrame,
     repair_payload: Mapping[str, object] | None,
@@ -719,7 +877,7 @@ def _build_top100_repair_swap_candidates(
     if learned_contests <= 0:
         return pd.DataFrame()
     swap_counter_raw = repair_payload.get("swap_counter", {})
-    swap_order = [3, 2, 4]
+    swap_order = [3, 4, 2, 5]
     if isinstance(swap_counter_raw, dict) and swap_counter_raw:
         swap_order = [
             int(key)
@@ -727,13 +885,13 @@ def _build_top100_repair_swap_candidates(
                 swap_counter_raw.items(),
                 key=lambda item: (-float(item[1] or 0.0), str(item[0])),
             )
-            if str(key).isdigit() and 2 <= int(key) <= 4
-        ] or [3, 2, 4]
+            if str(key).isdigit() and 2 <= int(key) <= 5
+        ] or [3, 4, 2, 5]
 
     seen = {str(value) for value in existing_nums}
     rows: List[Dict[str, object]] = []
     seed_rows = selected_games.head(min(len(selected_games), max(30, int(top_count)))).copy()
-    target_rows = max(int(top_count) * 22, 1600)
+    target_rows = max(int(top_count) * 28, 2200)
     for _, seed in seed_rows.iterrows():
         try:
             nums = _parse_nums(str(seed["nums"]))
@@ -741,8 +899,8 @@ def _build_top100_repair_swap_candidates(
             continue
         nums_set = set(nums)
         outside = [n for n in NUMBERS if n not in nums_set]
-        add_pool = sorted(outside, key=lambda n: (-add_scores.get(n, 0.0), n))[:9]
-        remove_pool = sorted(nums, key=lambda n: (-remove_scores.get(n, 0.0), n))[:9]
+        add_pool = sorted(outside, key=lambda n: (-add_scores.get(n, 0.0), n))[:12]
+        remove_pool = sorted(nums, key=lambda n: (-remove_scores.get(n, 0.0), n))[:12]
         if not add_pool or not remove_pool:
             continue
         local: List[Tuple[float, str, int, Tuple[int, ...], Tuple[int, ...]]] = []
@@ -865,6 +1023,12 @@ def _is_repair_candidate(row: Mapping[str, object]) -> bool:
     return source.startswith("repair_top100_") or weights.startswith("top100_repair_")
 
 
+def _is_last_draw_neighborhood_candidate(row: Mapping[str, object]) -> bool:
+    source = str(row.get("source_model", "") or "")
+    weights = str(row.get("score_weights", "") or "")
+    return source.startswith("last_draw_neighborhood_") or weights.startswith("last_draw_neighborhood_")
+
+
 def _portfolio_adjusted_score(
     row: Mapping[str, object],
     nums: Sequence[int],
@@ -896,7 +1060,12 @@ def _portfolio_adjusted_score(
         closure_bonus = 5.5 + min(10.0, coverage_pct * 0.16)
     repair_bonus = 0.0
     if _is_repair_candidate(row):
-        repair_bonus = 6.0 + min(7.0, _safe_float(row, "score_reparo_top100", 0.0) * 0.045)
+        repair_bonus = 8.0 + min(10.0, _safe_float(row, "score_reparo_top100", 0.0) * 0.060)
+    neighborhood_bonus = 0.0
+    if _is_last_draw_neighborhood_candidate(row):
+        swap_size = int(_safe_float(row, "vizinhanca_trocas", 4.0))
+        swap_bonus = {2: 3.5, 3: 6.5, 4: 6.0, 5: 4.8, 6: 3.2}.get(swap_size, 3.0)
+        neighborhood_bonus = swap_bonus + min(7.0, _safe_float(row, "score_vizinhanca_ultimo_sorteio", base) * 0.055)
     return round(
         base
         - (overuse_penalty * 1.08)
@@ -905,7 +1074,8 @@ def _portfolio_adjusted_score(
         + (underuse_bonus * 0.18)
         + first_bonus
         + closure_bonus
-        + repair_bonus,
+        + repair_bonus
+        + neighborhood_bonus,
         6,
     )
 
@@ -1135,9 +1305,10 @@ def _build_report(
         "8. regimes historicos recentes e longos;",
         "9. detector de falso positivo;",
         "10. score learning-to-rank interno para reordenar os candidatos;",
-        "11. refinador Top50 pos-erro, quando treinado, para subir gabaritos historicos contra falsos positivos.",
-        "12. reparo Top100 por quase-acerto, quando treinado, para trocar dezenas provaveis de sair/entrar a partir de concursos encerrados.",
-        "13. aprendizado walk-forward Top100, quando treinado, para ajustar o ranking dos 100 jogos concurso a concurso.",
+        "11. refinador Top50 pos-erro, quando treinado, para subir gabaritos historicos contra falsos positivos;",
+        "12. reparo Top100 por quase-acerto, quando treinado, para trocar dezenas provaveis de sair/entrar a partir de concursos encerrados;",
+        "13. aprendizado walk-forward Top100, quando treinado, para ajustar o ranking dos 100 jogos concurso a concurso;",
+        "14. vizinhanca do ultimo sorteio real, criando jogos por troca controlada de 2 a 6 dezenas para capturar transicoes proximas.",
         "",
         "## Top 100",
         "",
@@ -1221,7 +1392,15 @@ def build_top100_prediction(
             top_count=int(top_count),
             target_rows=max(int(top_count) * 8, 800),
         )
-        scored_pool = pd.concat([base_pool, hedge_pool], ignore_index=True).drop_duplicates(subset=["nums"], keep="first")
+        neighborhood_pool = _build_last_draw_neighborhood_candidates(
+            df,
+            list(base_pool["nums"].astype(str)) + (list(hedge_pool["nums"].astype(str)) if "nums" in hedge_pool.columns else []),
+            top_count=int(top_count),
+            repair_payload=repair_payload,
+            target_rows=max(int(top_count) * 10, 1000),
+            quick_mode=True,
+        )
+        scored_pool = pd.concat([base_pool, hedge_pool, neighborhood_pool], ignore_index=True).drop_duplicates(subset=["nums"], keep="first")
     else:
         hedge_pool = _build_coverage_hedge_candidates(df, base_pool["nums"].astype(str).tolist() if "nums" in base_pool.columns else [], top_count=int(top_count))
         closure_pool = _build_closure_hedge_candidates(
@@ -1230,7 +1409,16 @@ def build_top100_prediction(
             list(base_pool["nums"].astype(str)) + (list(hedge_pool["nums"].astype(str)) if "nums" in hedge_pool.columns else []),
             top_count=int(top_count),
         )
-        scored_pool = pd.concat([base_pool, hedge_pool, closure_pool], ignore_index=True).drop_duplicates(subset=["nums"], keep="first")
+        neighborhood_pool = _build_last_draw_neighborhood_candidates(
+            df,
+            list(base_pool["nums"].astype(str))
+            + (list(hedge_pool["nums"].astype(str)) if "nums" in hedge_pool.columns else [])
+            + (list(closure_pool["nums"].astype(str)) if "nums" in closure_pool.columns else []),
+            top_count=int(top_count),
+            repair_payload=repair_payload,
+            quick_mode=False,
+        )
+        scored_pool = pd.concat([base_pool, hedge_pool, closure_pool, neighborhood_pool], ignore_index=True).drop_duplicates(subset=["nums"], keep="first")
     enriched = enrich_candidates_with_top100_scores(
         scored_pool,
         df,
@@ -1330,6 +1518,7 @@ def run_top100_backtest(
     exhaustive_limit: int | None,
     weights: Mapping[str, float] | None,
     refinement_payload: Mapping[str, object] | None = None,
+    repair_payload: Mapping[str, object] | None = None,
     top100_learning_payload: Mapping[str, object] | None = None,
     results_csv_path: Path,
     summary_csv_path: Path,
@@ -1377,7 +1566,16 @@ def run_top100_backtest(
             list(base_pool["nums"].astype(str)) + (list(hedge_pool["nums"].astype(str)) if "nums" in hedge_pool.columns else []),
             top_count=int(top_count),
         )
-        scored_pool = pd.concat([base_pool, hedge_pool, closure_pool], ignore_index=True).drop_duplicates(subset=["nums"], keep="first")
+        neighborhood_pool = _build_last_draw_neighborhood_candidates(
+            train_df,
+            list(base_pool["nums"].astype(str))
+            + (list(hedge_pool["nums"].astype(str)) if "nums" in hedge_pool.columns else [])
+            + (list(closure_pool["nums"].astype(str)) if "nums" in closure_pool.columns else []),
+            top_count=int(top_count),
+            repair_payload=repair_payload,
+            quick_mode=False,
+        )
+        scored_pool = pd.concat([base_pool, hedge_pool, closure_pool, neighborhood_pool], ignore_index=True).drop_duplicates(subset=["nums"], keep="first")
         enriched = enrich_candidates_with_top100_scores(
             scored_pool,
             train_df,
