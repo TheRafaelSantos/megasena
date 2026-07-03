@@ -896,6 +896,7 @@ def _build_top100_repair_swap_candidates(
     target_rows = max(int(top_count) * (12 if quick_mode else 28), 1000 if quick_mode else 2200)
     pool_limit = 10 if quick_mode else 12
     local_limit = 18 if quick_mode else 36
+    repair_combo_limit = 8 if quick_mode else 24
     for _, seed in seed_rows.iterrows():
         try:
             nums = _parse_nums(str(seed["nums"]))
@@ -912,12 +913,14 @@ def _build_top100_repair_swap_candidates(
         for swap_size in swap_order:
             if swap_size > len(add_pool) or swap_size > len(remove_pool):
                 continue
-            for removed in combinations(remove_pool, int(swap_size)):
-                remove_strength = sum(remove_scores.get(int(n), 0.0) for n in removed)
+            remove_combos = _ranked_combos_by_number_score(remove_pool, int(swap_size), remove_scores, limit=repair_combo_limit)
+            add_combos = _ranked_combos_by_number_score(add_pool, int(swap_size), add_scores, limit=repair_combo_limit)
+            for remove_avg, removed in remove_combos:
+                remove_strength = float(remove_avg) * float(swap_size)
                 if remove_strength <= 0.0:
                     continue
-                for added in combinations(add_pool, int(swap_size)):
-                    add_strength = sum(add_scores.get(int(n), 0.0) for n in added)
+                for add_avg, added in add_combos:
+                    add_strength = float(add_avg) * float(swap_size)
                     if add_strength <= 0.0:
                         continue
                     repaired = tuple(sorted((nums_set - set(removed)) | set(added)))
