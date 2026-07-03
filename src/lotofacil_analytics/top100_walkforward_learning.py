@@ -532,7 +532,7 @@ class Top100WalkForwardLearningPipeline:
                 list(base_pool["nums"].astype(str)) + (list(hedge_pool["nums"].astype(str)) if "nums" in hedge_pool.columns else []),
                 top_count=int(top_count),
                 repair_payload=repair_payload,
-                target_rows=max(int(top_count) * 10, 1000),
+                target_rows=max(int(top_count) * 6, 600),
                 quick_mode=True,
             )
             scored_pool = pd.concat([base_pool, hedge_pool, neighborhood_pool], ignore_index=True).drop_duplicates(subset=["nums"], keep="first")

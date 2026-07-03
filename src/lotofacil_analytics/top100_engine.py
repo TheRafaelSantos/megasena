@@ -782,8 +782,8 @@ def _build_last_draw_neighborhood_candidates(
             if str(key).isdigit() and 2 <= int(key) <= 6 and int(key) not in learned_order:
                 learned_order.append(int(key))
     swap_order = learned_order + [size for size in [3, 4, 5, 2, 6] if size not in learned_order]
-    combo_limit = 16 if quick_mode else 34
-    target_rows = int(target_rows) if target_rows is not None else max(int(top_count) * (10 if quick_mode else 18), 1000 if quick_mode else 1600)
+    combo_limit = 10 if quick_mode else 34
+    target_rows = int(target_rows) if target_rows is not None else max(int(top_count) * (6 if quick_mode else 18), 600 if quick_mode else 1600)
     seen = {str(value) for value in existing_nums}
     rng = random.Random(910000 + last_concurso + (learned_contests * 31))
     rows: List[Dict[str, object]] = []
@@ -820,7 +820,7 @@ def _build_last_draw_neighborhood_candidates(
                 )
                 local.append((round(score, 6), nums_text, tuple(sorted(removed)), tuple(sorted(added))))
         local.sort(key=lambda item: (-item[0], item[1]))
-        for score, nums_text, removed, added in local[: max(80, int(top_count))]:
+        for score, nums_text, removed, added in local[: max(55 if quick_mode else 80, int(top_count))]:
             if nums_text in seen:
                 continue
             seen.add(nums_text)
@@ -866,6 +866,7 @@ def _build_top100_repair_swap_candidates(
     existing_nums: Sequence[str],
     *,
     top_count: int,
+    quick_mode: bool = False,
 ) -> pd.DataFrame:
     if int(top_count) < 50 or not repair_payload or selected_games.empty:
         return pd.DataFrame()
@@ -890,8 +891,11 @@ def _build_top100_repair_swap_candidates(
 
     seen = {str(value) for value in existing_nums}
     rows: List[Dict[str, object]] = []
-    seed_rows = selected_games.head(min(len(selected_games), max(30, int(top_count)))).copy()
-    target_rows = max(int(top_count) * 28, 2200)
+    seed_limit = max(24, min(int(top_count), 55)) if quick_mode else max(30, int(top_count))
+    seed_rows = selected_games.head(min(len(selected_games), seed_limit)).copy()
+    target_rows = max(int(top_count) * (12 if quick_mode else 28), 1000 if quick_mode else 2200)
+    pool_limit = 10 if quick_mode else 12
+    local_limit = 18 if quick_mode else 36
     for _, seed in seed_rows.iterrows():
         try:
             nums = _parse_nums(str(seed["nums"]))
@@ -899,8 +903,8 @@ def _build_top100_repair_swap_candidates(
             continue
         nums_set = set(nums)
         outside = [n for n in NUMBERS if n not in nums_set]
-        add_pool = sorted(outside, key=lambda n: (-add_scores.get(n, 0.0), n))[:12]
-        remove_pool = sorted(nums, key=lambda n: (-remove_scores.get(n, 0.0), n))[:12]
+        add_pool = sorted(outside, key=lambda n: (-add_scores.get(n, 0.0), n))[:pool_limit]
+        remove_pool = sorted(nums, key=lambda n: (-remove_scores.get(n, 0.0), n))[:pool_limit]
         if not add_pool or not remove_pool:
             continue
         local: List[Tuple[float, str, int, Tuple[int, ...], Tuple[int, ...]]] = []
@@ -930,7 +934,7 @@ def _build_top100_repair_swap_candidates(
                     repair_score = seed_score + ((add_strength + remove_strength) / float(swap_size) * 0.12) - (float(swap_size) * 0.85)
                     local.append((repair_score, nums_text, int(swap_size), tuple(sorted(removed)), tuple(sorted(added))))
         local.sort(key=lambda item: (-item[0], item[1]))
-        for repair_score, nums_text, swap_size, removed, added in local[:36]:
+        for repair_score, nums_text, swap_size, removed, added in local[:local_limit]:
             if nums_text in seen:
                 continue
             seen.add(nums_text)
@@ -1397,7 +1401,7 @@ def build_top100_prediction(
             list(base_pool["nums"].astype(str)) + (list(hedge_pool["nums"].astype(str)) if "nums" in hedge_pool.columns else []),
             top_count=int(top_count),
             repair_payload=repair_payload,
-            target_rows=max(int(top_count) * 10, 1000),
+            target_rows=max(int(top_count) * 6, 600),
             quick_mode=True,
         )
         scored_pool = pd.concat([base_pool, hedge_pool, neighborhood_pool], ignore_index=True).drop_duplicates(subset=["nums"], keep="first")
@@ -1431,6 +1435,7 @@ def build_top100_prediction(
         repair_payload,
         list(scored_pool["nums"].astype(str)) + list(preliminary_games["nums"].astype(str)),
         top_count=int(top_count),
+        quick_mode=quick_mode,
     )
     if not repair_pool.empty:
         repair_enriched = enrich_candidates_with_top100_scores(

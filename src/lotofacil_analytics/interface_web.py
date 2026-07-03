@@ -679,7 +679,7 @@ def _run_top100_job(config: AppConfig, logger: logging.Logger) -> None:
 def _start_top100_job(config: AppConfig, logger: logging.Logger) -> dict[str, Any]:
     settings = _top100_web_settings()
     with _TOP100_JOB_LOCK:
-        if _TOP100_JOB.get("status") == "running":
+        if _TOP100_JOB.get("status") in {"starting", "running"}:
             return dict(_TOP100_JOB)
         _TOP100_JOB.update(
             {
