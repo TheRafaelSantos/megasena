@@ -38,6 +38,7 @@ DIAGONAL_1 = {1, 7, 13, 19, 25}
 DIAGONAL_2 = {5, 9, 13, 17, 21}
 TOP100_SOURCE_MODEL = "top100_ranker_v1_hard_negatives_advanced_studies"
 _ADVANCED_MODEL_CACHE: Dict[Tuple[int, int, str], "AdvancedStudyModel"] = {}
+_TRANSITION_PROFILE_CACHE: Dict[Tuple[int, int, str], Dict[str, object]] = {}
 
 
 @dataclass(frozen=True)
@@ -725,6 +726,99 @@ def _number_score_from_payload(payload: Mapping[str, object], key: str) -> Dict[
     return out
 
 
+def _normalize_number_scores(values: Mapping[int, float]) -> Dict[int, float]:
+    if not values:
+        return {}
+    max_value = max(float(value) for value in values.values()) or 1.0
+    return {int(key): round(float(value) / max_value * 100.0, 6) for key, value in values.items()}
+
+
+def _normalize_swap_scores(values: Mapping[int, float]) -> Dict[int, float]:
+    if not values:
+        return {}
+    max_value = max(float(value) for value in values.values()) or 1.0
+    return {int(key): round(float(value) / max_value * 100.0, 6) for key, value in values.items()}
+
+
+def _build_transition_profile(concursos: pd.DataFrame) -> Dict[str, object]:
+    key = _advanced_model_cache_key(concursos)
+    cached = _TRANSITION_PROFILE_CACHE.get(key)
+    if cached is not None:
+        return cached
+    if concursos.empty or len(concursos) < 2:
+        return {"add_scores": {}, "remove_scores": {}, "keep_scores": {}, "swap_scores": {}}
+
+    df = concursos.copy().sort_values("concurso").reset_index(drop=True)
+    draws = [_nums_from_row(row) for _, row in df.iterrows()]
+    add_counter: Counter[int] = Counter()
+    remove_counter: Counter[int] = Counter()
+    keep_counter: Counter[int] = Counter()
+    absent_counter: Counter[int] = Counter()
+    present_counter: Counter[int] = Counter()
+    swap_counter: Counter[int] = Counter()
+    recent_add_counter: Counter[int] = Counter()
+    recent_remove_counter: Counter[int] = Counter()
+    recent_keep_counter: Counter[int] = Counter()
+    recent_window = 180
+    total_transitions = max(1, len(draws) - 1)
+
+    for idx in range(1, len(draws)):
+        prev = set(draws[idx - 1])
+        current = set(draws[idx])
+        entered = current - prev
+        exited = prev - current
+        stayed = current & prev
+        recency_weight = 0.65 + (float(idx) / float(total_transitions)) * 0.70
+        if idx >= len(draws) - recent_window:
+            recency_weight += 0.55
+        for n in NUMBERS:
+            if n in prev:
+                present_counter[n] += recency_weight
+            else:
+                absent_counter[n] += recency_weight
+        for n in entered:
+            add_counter[n] += recency_weight
+            if idx >= len(draws) - recent_window:
+                recent_add_counter[n] += recency_weight
+        for n in exited:
+            remove_counter[n] += recency_weight
+            if idx >= len(draws) - recent_window:
+                recent_remove_counter[n] += recency_weight
+        for n in stayed:
+            keep_counter[n] += recency_weight
+            if idx >= len(draws) - recent_window:
+                recent_keep_counter[n] += recency_weight
+        swap_counter[len(entered)] += recency_weight
+
+    add_rate = {
+        n: (float(add_counter.get(n, 0.0)) / max(1.0, float(absent_counter.get(n, 0.0)))) * 100.0
+        for n in NUMBERS
+    }
+    remove_rate = {
+        n: (float(remove_counter.get(n, 0.0)) / max(1.0, float(present_counter.get(n, 0.0)))) * 100.0
+        for n in NUMBERS
+    }
+    keep_rate = {
+        n: (float(keep_counter.get(n, 0.0)) / max(1.0, float(present_counter.get(n, 0.0)))) * 100.0
+        for n in NUMBERS
+    }
+    profile = {
+        "add_scores": _normalize_number_scores(add_rate),
+        "remove_scores": _normalize_number_scores(remove_rate),
+        "keep_scores": _normalize_number_scores(keep_rate),
+        "recent_add_scores": _normalize_number_scores(recent_add_counter),
+        "recent_remove_scores": _normalize_number_scores(recent_remove_counter),
+        "recent_keep_scores": _normalize_number_scores(recent_keep_counter),
+        "swap_scores": _normalize_swap_scores(swap_counter),
+    }
+    _TRANSITION_PROFILE_CACHE[key] = profile
+    if len(_TRANSITION_PROFILE_CACHE) > 4:
+        oldest_key = next(iter(_TRANSITION_PROFILE_CACHE))
+        if oldest_key != key:
+            _TRANSITION_PROFILE_CACHE.pop(oldest_key, None)
+    return profile
+
+
 def _ranked_combos_by_number_score(
     pool: Sequence[int],
     size: int,
@@ -765,6 +859,14 @@ def _build_last_draw_neighborhood_candidates(
     add_scores = _number_score_from_payload(payload, "add_scores")
     remove_scores = _number_score_from_payload(payload, "remove_scores")
     learned_contests = int(payload.get("contests", 0) or 0) if payload else 0
+    transition_profile = _build_transition_profile(df)
+    transition_add = transition_profile.get("add_scores", {}) if isinstance(transition_profile.get("add_scores"), dict) else {}
+    transition_remove = transition_profile.get("remove_scores", {}) if isinstance(transition_profile.get("remove_scores"), dict) else {}
+    transition_keep = transition_profile.get("keep_scores", {}) if isinstance(transition_profile.get("keep_scores"), dict) else {}
+    recent_transition_add = transition_profile.get("recent_add_scores", {}) if isinstance(transition_profile.get("recent_add_scores"), dict) else {}
+    recent_transition_remove = transition_profile.get("recent_remove_scores", {}) if isinstance(transition_profile.get("recent_remove_scores"), dict) else {}
+    recent_transition_keep = transition_profile.get("recent_keep_scores", {}) if isinstance(transition_profile.get("recent_keep_scores"), dict) else {}
+    transition_swap_scores = transition_profile.get("swap_scores", {}) if isinstance(transition_profile.get("swap_scores"), dict) else {}
     low_recent = _recent_low_frequency_numbers(df, window=30)
     low_rank = {int(n): int(idx) for idx, n in enumerate(low_recent)}
 
@@ -780,16 +882,22 @@ def _build_last_draw_neighborhood_candidates(
 
     def add_strength(n: int) -> float:
         learned = float(add_scores.get(int(n), 0.0))
+        transition = float(transition_add.get(int(n), 0.0))
+        transition_recent = float(recent_transition_add.get(int(n), 0.0))
         recent_balance = _score_closeness(recent_counts.get(int(n), 0), expected_recent, max(1.0, expected_recent * 0.22))
         history_balance = _score_closeness(all_counts.get(int(n), 0), expected_all, max(1.0, expected_all * 0.16))
         low_bonus = max(0.0, 24.0 - float(low_rank.get(int(n), 24))) / 24.0 * 18.0
-        return round((learned * 0.62) + (recent_balance * 0.18) + (history_balance * 0.12) + low_bonus, 6)
+        return round((learned * 0.34) + (transition * 0.28) + (transition_recent * 0.12) + (recent_balance * 0.10) + (history_balance * 0.06) + low_bonus, 6)
 
     def remove_strength(n: int) -> float:
         learned = float(remove_scores.get(int(n), 0.0))
+        transition = float(transition_remove.get(int(n), 0.0))
+        transition_recent = float(recent_transition_remove.get(int(n), 0.0))
+        keep = float(transition_keep.get(int(n), 0.0))
+        recent_keep = float(recent_transition_keep.get(int(n), 0.0))
         recent_over = max(0.0, float(recent_counts.get(int(n), 0)) - expected_recent) / max(1.0, expected_recent * 0.18) * 22.0
         history_over = max(0.0, float(all_counts.get(int(n), 0)) - expected_all) / max(1.0, expected_all * 0.12) * 12.0
-        return round((learned * 0.66) + recent_over + history_over, 6)
+        return round(max(0.0, (learned * 0.34) + (transition * 0.28) + (transition_recent * 0.12) + recent_over + history_over - (keep * 0.07) - (recent_keep * 0.05)), 6)
 
     add_rank = {n: add_strength(n) for n in outside}
     remove_rank = {n: remove_strength(n) for n in last_draw}
@@ -804,7 +912,15 @@ def _build_last_draw_neighborhood_candidates(
         for key, _value in sorted(swap_counter_raw.items(), key=lambda item: (-float(item[1] or 0.0), str(item[0]))):
             if str(key).isdigit() and 2 <= int(key) <= 6 and int(key) not in learned_order:
                 learned_order.append(int(key))
-    swap_order = learned_order + [size for size in [3, 4, 5, 2, 6] if size not in learned_order]
+    transition_order = [
+        int(key)
+        for key, _value in sorted(
+            transition_swap_scores.items(),
+            key=lambda item: (-float(item[1] or 0.0), str(item[0])),
+        )
+        if 2 <= int(key) <= 7
+    ]
+    swap_order = learned_order + [size for size in transition_order if size not in learned_order] + [size for size in [5, 4, 6, 3, 2, 7] if size not in learned_order and size not in transition_order]
     combo_limit = 10 if quick_mode else 34
     target_rows = int(target_rows) if target_rows is not None else max(int(top_count) * (6 if quick_mode else 18), 600 if quick_mode else 1600)
     seen = {str(value) for value in existing_nums}
@@ -814,8 +930,11 @@ def _build_last_draw_neighborhood_candidates(
     for swap_size in swap_order:
         if int(swap_size) > len(add_pool) or int(swap_size) > len(remove_pool):
             continue
-        add_combos = _ranked_combos_by_number_score(add_pool, int(swap_size), add_rank, limit=combo_limit)
-        remove_combos = _ranked_combos_by_number_score(remove_pool, int(swap_size), remove_rank, limit=combo_limit)
+        dynamic_combo_limit = combo_limit
+        if quick_mode and int(swap_size) in {4, 5, 6}:
+            dynamic_combo_limit = 24
+        add_combos = _ranked_combos_by_number_score(add_pool, int(swap_size), add_rank, limit=dynamic_combo_limit)
+        remove_combos = _ranked_combos_by_number_score(remove_pool, int(swap_size), remove_rank, limit=dynamic_combo_limit)
         local: List[Tuple[float, str, Tuple[int, ...], Tuple[int, ...]]] = []
         for remove_score, removed in remove_combos:
             for add_score, added in add_combos:
@@ -833,11 +952,13 @@ def _build_last_draw_neighborhood_candidates(
                 geometry_score = (_distribution_score(rows_count, [3, 3, 3, 3, 3], scale=0.75) * 0.55) + (
                     _distribution_score(cols_count, [3, 3, 3, 3, 3], scale=0.75) * 0.45
                 )
-                swap_preference = {2: 78.0, 3: 92.0, 4: 89.0, 5: 84.0, 6: 78.0}.get(int(swap_size), 76.0)
+                transition_swap = float(transition_swap_scores.get(int(swap_size), 0.0))
+                swap_preference = {2: 78.0, 3: 88.0, 4: 91.0, 5: 94.0, 6: 86.0, 7: 78.0}.get(int(swap_size), 76.0)
                 score = (
-                    swap_preference * 0.34
+                    swap_preference * 0.26
+                    + transition_swap * 0.16
                     + ((float(remove_score) + float(add_score)) / 2.0) * 0.36
-                    + geometry_score * 0.18
+                    + geometry_score * 0.14
                     + rng.random() * 1.8
                     + min(8.0, learned_contests * 0.06)
                 )

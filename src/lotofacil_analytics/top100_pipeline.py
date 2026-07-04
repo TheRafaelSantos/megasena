@@ -96,6 +96,7 @@ class Top100Pipeline:
             exhaustive_limit=exhaustive_limit,
             weights=load_supervised_calibrated_weights(self.config.supervised_calibration_weights_json_path),
             refinement_payload=load_top50_refinement_payload(self.config.top50_refinement_weights_json_path),
+            repair_payload=load_top100_repair_payload(self.config.top100_repair_weights_json_path),
             top100_learning_payload=load_top100_learning_payload(self.config.top100_learning_weights_json_path),
             results_csv_path=self.config.top100_backtest_csv_path,
             summary_csv_path=self.config.top100_backtest_summary_csv_path,
