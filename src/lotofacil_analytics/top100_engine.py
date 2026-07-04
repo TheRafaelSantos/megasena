@@ -1022,7 +1022,7 @@ def _build_top100_repair_swap_candidates(
     if learned_contests <= 0:
         return pd.DataFrame()
     swap_counter_raw = repair_payload.get("swap_counter", {})
-    swap_order = [3, 4, 2, 5]
+    swap_order = [3, 4, 2, 1, 5]
     if isinstance(swap_counter_raw, dict) and swap_counter_raw:
         swap_order = [
             int(key)
@@ -1030,17 +1030,54 @@ def _build_top100_repair_swap_candidates(
                 swap_counter_raw.items(),
                 key=lambda item: (-float(item[1] or 0.0), str(item[0])),
             )
-            if str(key).isdigit() and 2 <= int(key) <= 5
-        ] or [3, 4, 2, 5]
+            if str(key).isdigit() and 1 <= int(key) <= 5
+        ] or [3, 4, 2, 1, 5]
+    swap_order = swap_order + [size for size in [3, 4, 2, 1, 5] if size not in swap_order]
 
     seen = {str(value) for value in existing_nums}
     rows: List[Dict[str, object]] = []
-    seed_limit = max(24, min(int(top_count), 55)) if quick_mode else max(30, int(top_count))
+    seed_limit = max(40, min(int(top_count), 100)) if quick_mode else max(30, int(top_count))
     seed_rows = selected_games.head(min(len(selected_games), seed_limit)).copy()
-    target_rows = max(int(top_count) * (12 if quick_mode else 28), 1000 if quick_mode else 2200)
-    pool_limit = 10 if quick_mode else 12
-    local_limit = 18 if quick_mode else 36
-    repair_combo_limit = 8 if quick_mode else 24
+    target_rows = max(int(top_count) * (30 if quick_mode else 28), 3000 if quick_mode else 2200)
+    pool_limit = 15 if quick_mode else 12
+    local_limit = 46 if quick_mode else 36
+    repair_combo_limit = 120 if quick_mode else 24
+
+    def pick_local_repairs(local_rows: List[Tuple[float, str, int, Tuple[int, ...], Tuple[int, ...]]], limit: int) -> List[Tuple[float, str, int, Tuple[int, ...], Tuple[int, ...]]]:
+        if not local_rows:
+            return []
+        local_rows.sort(key=lambda item: (-item[0], item[1]))
+        selected_local: List[Tuple[float, str, int, Tuple[int, ...], Tuple[int, ...]]] = []
+        selected_nums_local: set[str] = set()
+
+        def add_item(item: Tuple[float, str, int, Tuple[int, ...], Tuple[int, ...]]) -> None:
+            if len(selected_local) >= int(limit):
+                return
+            nums_text = item[1]
+            if nums_text in selected_nums_local:
+                return
+            selected_local.append(item)
+            selected_nums_local.add(nums_text)
+
+        top_quota = max(10, int(limit) // 2)
+        for item in local_rows[:top_quota]:
+            add_item(item)
+        remaining = int(limit) - len(selected_local)
+        if remaining > 0 and len(local_rows) > top_quota:
+            span = len(local_rows) - 1
+            steps = max(remaining * 3, 1)
+            for step in range(1, steps + 1):
+                pos = min(span, int(round(float(step) * float(span) / float(steps + 1))))
+                add_item(local_rows[pos])
+                if len(selected_local) >= int(limit):
+                    break
+        if len(selected_local) < int(limit):
+            for item in local_rows[top_quota:]:
+                add_item(item)
+                if len(selected_local) >= int(limit):
+                    break
+        return selected_local
+
     for _, seed in seed_rows.iterrows():
         try:
             nums = _parse_nums(str(seed["nums"]))
@@ -1080,8 +1117,7 @@ def _build_top100_repair_swap_candidates(
                         continue
                     repair_score = seed_score + ((add_strength + remove_strength) / float(swap_size) * 0.12) - (float(swap_size) * 0.85)
                     local.append((repair_score, nums_text, int(swap_size), tuple(sorted(removed)), tuple(sorted(added))))
-        local.sort(key=lambda item: (-item[0], item[1]))
-        for repair_score, nums_text, swap_size, removed, added in local[:local_limit]:
+        for repair_score, nums_text, swap_size, removed, added in pick_local_repairs(local, local_limit):
             if nums_text in seen:
                 continue
             seen.add(nums_text)
