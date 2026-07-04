@@ -1011,6 +1011,12 @@ def _build_top100_repair_swap_candidates(
     *,
     top_count: int,
     quick_mode: bool = False,
+    seed_limit_override: int | None = None,
+    target_rows_override: int | None = None,
+    pool_limit_override: int | None = None,
+    local_limit_override: int | None = None,
+    repair_combo_limit_override: int | None = None,
+    swap_order_override: Sequence[int] | None = None,
 ) -> pd.DataFrame:
     if int(top_count) < 50 or not repair_payload or selected_games.empty:
         return pd.DataFrame()
@@ -1033,15 +1039,19 @@ def _build_top100_repair_swap_candidates(
             if str(key).isdigit() and 1 <= int(key) <= 5
         ] or [3, 4, 2, 1, 5]
     swap_order = swap_order + [size for size in [3, 4, 2, 1, 5] if size not in swap_order]
+    if swap_order_override is not None:
+        override = [int(size) for size in swap_order_override if 1 <= int(size) <= 5]
+        if override:
+            swap_order = override
 
     seen = {str(value) for value in existing_nums}
     rows: List[Dict[str, object]] = []
-    seed_limit = max(40, min(int(top_count), 100)) if quick_mode else max(30, int(top_count))
+    seed_limit = int(seed_limit_override) if seed_limit_override is not None else (max(40, min(int(top_count), 100)) if quick_mode else max(30, int(top_count)))
     seed_rows = selected_games.head(min(len(selected_games), seed_limit)).copy()
-    target_rows = max(int(top_count) * (30 if quick_mode else 28), 3000 if quick_mode else 2200)
-    pool_limit = 15 if quick_mode else 12
-    local_limit = 46 if quick_mode else 36
-    repair_combo_limit = 120 if quick_mode else 24
+    target_rows = int(target_rows_override) if target_rows_override is not None else max(int(top_count) * (30 if quick_mode else 28), 3000 if quick_mode else 2200)
+    pool_limit = int(pool_limit_override) if pool_limit_override is not None else (15 if quick_mode else 12)
+    local_limit = int(local_limit_override) if local_limit_override is not None else (46 if quick_mode else 36)
+    repair_combo_limit = int(repair_combo_limit_override) if repair_combo_limit_override is not None else (120 if quick_mode else 24)
 
     def pick_local_repairs(local_rows: List[Tuple[float, str, int, Tuple[int, ...], Tuple[int, ...]]], limit: int) -> List[Tuple[float, str, int, Tuple[int, ...], Tuple[int, ...]]]:
         if not local_rows:
@@ -1638,6 +1648,28 @@ def build_top100_prediction(
         )
         enriched = pd.concat([enriched, repair_enriched], ignore_index=True).drop_duplicates(subset=["nums"], keep="first")
     final_games = select_top100_portfolio(enriched, top_count=int(top_count), max_overlap=int(max_overlap))
+    micro_repair_pool = _build_top100_repair_swap_candidates(
+        final_games,
+        repair_payload,
+        list(enriched["nums"].astype(str)) + list(final_games["nums"].astype(str)),
+        top_count=int(top_count),
+        quick_mode=quick_mode,
+        seed_limit_override=int(top_count),
+        target_rows_override=max(int(top_count) * 12, 1200),
+        pool_limit_override=15,
+        local_limit_override=24,
+        repair_combo_limit_override=90,
+        swap_order_override=[1, 2],
+    )
+    if not micro_repair_pool.empty:
+        micro_repair_enriched = enrich_candidates_with_top100_scores(
+            micro_repair_pool,
+            df,
+            refinement_payload=refinement_payload,
+            top100_learning_payload=top100_learning_payload,
+        )
+        enriched = pd.concat([enriched, micro_repair_enriched], ignore_index=True).drop_duplicates(subset=["nums"], keep="first")
+        final_games = select_top100_portfolio(enriched, top_count=int(top_count), max_overlap=int(max_overlap))
     generated_at = datetime.now().isoformat(timespec="seconds")
     final_games.insert(0, "generated_at", generated_at)
     final_games.insert(1, "concurso_alvo", last_concurso + 1)
