@@ -8,7 +8,7 @@ from itertools import combinations
 from math import ceil
 from pathlib import Path
 from statistics import median
-from typing import Dict, List, Mapping, Sequence, Tuple
+from typing import Dict, List, Mapping, Sequence, Tuple, TypeVar
 
 import pandas as pd
 
@@ -39,6 +39,7 @@ DIAGONAL_2 = {5, 9, 13, 17, 21}
 TOP100_SOURCE_MODEL = "top100_ranker_v1_hard_negatives_advanced_studies"
 _ADVANCED_MODEL_CACHE: Dict[Tuple[int, int, str], "AdvancedStudyModel"] = {}
 _TRANSITION_PROFILE_CACHE: Dict[Tuple[int, int, str], Dict[str, object]] = {}
+T = TypeVar("T")
 
 
 @dataclass(frozen=True)
@@ -713,6 +714,154 @@ def _build_closure_hedge_candidates(
     return pd.DataFrame(rows)
 
 
+def _spread_pick(items: Sequence[T], *, limit: int, top_quota: int, bottom_quota: int = 0) -> List[T]:
+    if not items or int(limit) <= 0:
+        return []
+    picked: List[T] = []
+    seen: set[str] = set()
+
+    def add_item(item: T) -> None:
+        key = repr(item)
+        if key in seen or len(picked) >= int(limit):
+            return
+        picked.append(item)
+        seen.add(key)
+
+    for item in items[: max(0, int(top_quota))]:
+        add_item(item)
+    if bottom_quota > 0:
+        for item in items[-int(bottom_quota) :]:
+            add_item(item)
+    if len(picked) < int(limit):
+        span = len(items) - 1
+        slots = max(1, int(limit) - len(picked))
+        for step in range(1, slots * 3 + 1):
+            pos = min(span, int(round(float(step) * float(span) / float(slots * 3 + 1))))
+            add_item(items[pos])
+            if len(picked) >= int(limit):
+                break
+    if len(picked) < int(limit):
+        for item in items:
+            add_item(item)
+            if len(picked) >= int(limit):
+                break
+    return picked
+
+
+def _build_regime_break_candidates(
+    concursos: pd.DataFrame,
+    existing_nums: Sequence[str],
+    *,
+    top_count: int,
+    target_rows: int | None = None,
+) -> pd.DataFrame:
+    if int(top_count) < 50 or concursos.empty or len(concursos) < 2:
+        return pd.DataFrame()
+    df = concursos.copy().sort_values("concurso").reset_index(drop=True)
+    last_concurso = int(df.iloc[-1]["concurso"])
+    last_draw = tuple(_nums_from_row(df.iloc[-1]))
+    last_set = set(last_draw)
+    outside = tuple(n for n in NUMBERS if n not in last_set)
+    if len(outside) < 6:
+        return pd.DataFrame()
+
+    profile = _build_transition_profile(df)
+    add_scores = profile.get("add_scores", {}) if isinstance(profile.get("add_scores"), dict) else {}
+    recent_add_scores = profile.get("recent_add_scores", {}) if isinstance(profile.get("recent_add_scores"), dict) else {}
+    keep_scores = profile.get("keep_scores", {}) if isinstance(profile.get("keep_scores"), dict) else {}
+    recent_keep_scores = profile.get("recent_keep_scores", {}) if isinstance(profile.get("recent_keep_scores"), dict) else {}
+    remove_scores = profile.get("remove_scores", {}) if isinstance(profile.get("remove_scores"), dict) else {}
+
+    def add_score(combo: Sequence[int]) -> float:
+        return sum((float(add_scores.get(int(n), 0.0)) * 0.62) + (float(recent_add_scores.get(int(n), 0.0)) * 0.38) for n in combo)
+
+    def keep_score(combo: Sequence[int]) -> float:
+        return sum(
+            (float(keep_scores.get(int(n), 0.0)) * 0.46)
+            + (float(recent_keep_scores.get(int(n), 0.0)) * 0.24)
+            + ((100.0 - float(remove_scores.get(int(n), 0.0))) * 0.30)
+            for n in combo
+        )
+
+    target_rows = int(target_rows) if target_rows is not None else max(int(top_count) * 18, 1800)
+    seen = {str(value) for value in existing_nums}
+    rows: List[Dict[str, object]] = []
+    rng = random.Random(970000 + last_concurso)
+    scenarios = [(7, 118, 34, 26, 80, 24, 8), (6, 96, 30, 18, 70, 22, 6)]
+
+    for swap_size, keep_limit, keep_top, keep_bottom, add_limit, add_top, add_bottom in scenarios:
+        keep_size = 15 - int(swap_size)
+        if keep_size <= 0 or int(swap_size) > len(outside):
+            continue
+        keep_ranked = sorted(
+            ((keep_score(combo), tuple(sorted(combo))) for combo in combinations(last_draw, keep_size)),
+            key=lambda item: (-item[0], item[1]),
+        )
+        add_ranked = sorted(
+            ((add_score(combo), tuple(sorted(combo))) for combo in combinations(outside, int(swap_size))),
+            key=lambda item: (-item[0], item[1]),
+        )
+        keep_picks = _spread_pick(keep_ranked, limit=keep_limit, top_quota=keep_top, bottom_quota=keep_bottom)
+        add_picks = _spread_pick(add_ranked, limit=add_limit, top_quota=add_top, bottom_quota=add_bottom)
+        if not keep_picks or not add_picks:
+            continue
+        for idx, (kscore, kept) in enumerate(keep_picks):
+            candidate_adds = [
+                add_picks[idx % len(add_picks)],
+                add_picks[(idx * 7 + 3) % len(add_picks)],
+                add_picks[-1 - (idx % min(len(add_picks), max(1, add_bottom or 1)))],
+            ]
+            if idx < len(add_picks):
+                candidate_adds.append(add_picks[idx])
+            for ascore, added in candidate_adds:
+                nums = tuple(sorted(set(kept) | set(added)))
+                if len(nums) != 15 or len(set(nums)) != 15:
+                    continue
+                rows_count, cols_count = _grid_counts(nums)
+                even_count = sum(1 for n in nums if int(n) % 2 == 0)
+                total = sum(int(n) for n in nums)
+                if not (5 <= even_count <= 10 and 160 <= total <= 230 and max(rows_count) <= 5 and max(cols_count) <= 5):
+                    continue
+                nums_text = _format_nums(nums)
+                if nums_text in seen:
+                    continue
+                seen.add(nums_text)
+                geometry_score = (_distribution_score(rows_count, [3, 3, 3, 3, 3], scale=0.75) * 0.55) + (
+                    _distribution_score(cols_count, [3, 3, 3, 3, 3], scale=0.75) * 0.45
+                )
+                score = 74.0 + (float(kscore) / max(1.0, keep_size) * 0.052) + (float(ascore) / max(1.0, swap_size) * 0.050) + (geometry_score * 0.050) + rng.random() * 1.6
+                rows.append(
+                    {
+                        "rank": 780000 + len(rows) + 1,
+                        "nums": nums_text,
+                        "score_final": round(min(94.0, max(73.0, score)), 6),
+                        "score_estatistico": round(min(94.0, max(73.0, score)), 6),
+                        "score_historico": 63.0,
+                        "score_atraso": 64.0,
+                        "score_combinatorio": 71.0,
+                        "score_localidade_numerologia": 50.0,
+                        "score_contextual": 52.0,
+                        "score_climatico": 50.0,
+                        "score_temporal_profundo": 59.0,
+                        "score_cenarios": 72.0,
+                        "score_contrarian": 78.0,
+                        "score_transicao": 76.0,
+                        "score_decisao_protegida": round(min(94.0, max(73.0, score)), 6),
+                        "score_cobertura_risco_falso_negativo": 86.0,
+                        "score_weights": f"regime_break_swap{int(swap_size)}_coverage",
+                        "source_model": f"regime_break_swap{int(swap_size)}",
+                        "metodo": f"regime_break_swap{int(swap_size)}",
+                        "concurso_base_final": last_concurso,
+                        "regime_break_trocas": int(swap_size),
+                        "regime_break_repetidas": _format_nums(kept),
+                        "regime_break_entradas": _format_nums(added),
+                    }
+                )
+                if len(rows) >= target_rows:
+                    return pd.DataFrame(rows)
+    return pd.DataFrame(rows)
+
+
 def _number_score_from_payload(payload: Mapping[str, object], key: str) -> Dict[int, float]:
     raw = payload.get(key)
     if not isinstance(raw, dict):
@@ -1216,6 +1365,12 @@ def _is_last_draw_neighborhood_candidate(row: Mapping[str, object]) -> bool:
     return source.startswith("last_draw_neighborhood_") or weights.startswith("last_draw_neighborhood_")
 
 
+def _is_regime_break_candidate(row: Mapping[str, object]) -> bool:
+    source = str(row.get("source_model", "") or "")
+    weights = str(row.get("score_weights", "") or "")
+    return source.startswith("regime_break_") or weights.startswith("regime_break_")
+
+
 def _portfolio_adjusted_score(
     row: Mapping[str, object],
     nums: Sequence[int],
@@ -1251,8 +1406,12 @@ def _portfolio_adjusted_score(
     neighborhood_bonus = 0.0
     if _is_last_draw_neighborhood_candidate(row):
         swap_size = int(_safe_float(row, "vizinhanca_trocas", 4.0))
-        swap_bonus = {2: 3.5, 3: 6.5, 4: 6.0, 5: 4.8, 6: 3.2}.get(swap_size, 3.0)
+        swap_bonus = {2: 3.5, 3: 6.5, 4: 6.0, 5: 4.8, 6: 4.2, 7: 5.2}.get(swap_size, 3.0)
         neighborhood_bonus = swap_bonus + min(7.0, _safe_float(row, "score_vizinhanca_ultimo_sorteio", base) * 0.055)
+    regime_break_bonus = 0.0
+    if _is_regime_break_candidate(row):
+        swap_size = int(_safe_float(row, "regime_break_trocas", 6.0))
+        regime_break_bonus = {6: 8.5, 7: 10.0}.get(swap_size, 7.0)
     return round(
         base
         - (overuse_penalty * 1.08)
@@ -1262,7 +1421,8 @@ def _portfolio_adjusted_score(
         + first_bonus
         + closure_bonus
         + repair_bonus
-        + neighborhood_bonus,
+        + neighborhood_bonus
+        + regime_break_bonus,
         6,
     )
 
@@ -1596,7 +1756,15 @@ def build_top100_prediction(
             target_rows=max(int(top_count) * 6, 600),
             quick_mode=True,
         )
-        scored_pool = pd.concat([base_pool, hedge_pool, neighborhood_pool], ignore_index=True).drop_duplicates(subset=["nums"], keep="first")
+        regime_break_pool = _build_regime_break_candidates(
+            df,
+            list(base_pool["nums"].astype(str))
+            + (list(hedge_pool["nums"].astype(str)) if "nums" in hedge_pool.columns else [])
+            + (list(neighborhood_pool["nums"].astype(str)) if "nums" in neighborhood_pool.columns else []),
+            top_count=int(top_count),
+            target_rows=max(int(top_count) * 14, 1400),
+        )
+        scored_pool = pd.concat([base_pool, hedge_pool, neighborhood_pool, regime_break_pool], ignore_index=True).drop_duplicates(subset=["nums"], keep="first")
     else:
         hedge_pool = _build_coverage_hedge_candidates(df, base_pool["nums"].astype(str).tolist() if "nums" in base_pool.columns else [], top_count=int(top_count))
         closure_pool = _build_closure_hedge_candidates(
@@ -1614,7 +1782,15 @@ def build_top100_prediction(
             repair_payload=repair_payload,
             quick_mode=False,
         )
-        scored_pool = pd.concat([base_pool, hedge_pool, closure_pool, neighborhood_pool], ignore_index=True).drop_duplicates(subset=["nums"], keep="first")
+        regime_break_pool = _build_regime_break_candidates(
+            df,
+            list(base_pool["nums"].astype(str))
+            + (list(hedge_pool["nums"].astype(str)) if "nums" in hedge_pool.columns else [])
+            + (list(closure_pool["nums"].astype(str)) if "nums" in closure_pool.columns else [])
+            + (list(neighborhood_pool["nums"].astype(str)) if "nums" in neighborhood_pool.columns else []),
+            top_count=int(top_count),
+        )
+        scored_pool = pd.concat([base_pool, hedge_pool, closure_pool, neighborhood_pool, regime_break_pool], ignore_index=True).drop_duplicates(subset=["nums"], keep="first")
     enriched = enrich_candidates_with_top100_scores(
         scored_pool,
         df,
